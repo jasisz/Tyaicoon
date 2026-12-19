@@ -5,9 +5,9 @@ A pipeline is an ordered list of stages. Each stage reads and writes named slots
 declares them; `ALL` stands for every public slot (a legacy function that takes the whole scene). The cache key of
 a stage is the hash of its name, version, code (its source and every harness module it imports, transitively),
 the hashes of the slots it reads, and the dependencies it was seen to use while it ran: the configuration keys and
-build arguments it read, and the files it opened (project files by digest, source cache files by size and
-modification time). A later run is a hit when the key matches and every recorded dependency is unchanged; the hit
-restores the slots the stage wrote, the source receipts it recorded and the context fields it set.
+build arguments it read, and the files it opened (by content digest).
+A later run is a hit when the key matches and every recorded dependency is unchanged. The hit restores the
+slots the stage wrote, the source receipts it recorded and the context fields it set.
 
 After every stage the runner hashes every slot and fails when a slot changed that the stage did not declare
 (`StageError`), so a missing declaration cannot make a cached rebuild differ from a cold one.
@@ -22,13 +22,12 @@ import io
 import json
 import os
 import sys
-import tempfile
 import textwrap
 import time
 from dataclasses import dataclass
 from pathlib import Path
 
-from .context import ROOT, write_json
+from .context import ROOT, write_bytes, write_json
 
 # sys.monitoring (code recording, CodeRecorder) arrived in Python 3.12.
 MIN_PYTHON = (3, 12)
@@ -335,13 +334,10 @@ def _config_value(config, key):
     return value_hash(config[key]) if key in config else None
 
 
-def _file_state(path, cache_root):
+def _file_state(path):
     path = Path(path)
     if not path.exists():
         return None
-    if cache_root and path.is_relative_to(cache_root):
-        stat = path.stat()  # source cache files are immutable and checked by their receipts
-        return f"size:{stat.st_size}:mtime:{stat.st_mtime_ns}"
     return _file_digest(path) if path.is_file() else "directory"
 
 
@@ -351,8 +347,9 @@ def _file_label(path, cache_root, config_root=None):
         return "root:" + str(path.relative_to(ROOT))
     if cache_root and path.is_relative_to(cache_root):
         return "cache:" + str(path.relative_to(cache_root))
-    if config_root and path.is_relative_to(config_root):
-        return "config:" + str(path.relative_to(config_root))
+    if config_root:
+        # A profile may refer to a catalogue in a sibling directory.
+        return "config:" + os.path.relpath(path, config_root)
     return None
 
 
@@ -377,9 +374,12 @@ def collect_dependencies(recorder, args):
     config = recorder.config
     config_root = config.get("_directory")
     files = {}
+    derived = getattr(context, "build_cache", None)
     for path in sorted(recorder.files):
+        if derived and Path(path).is_relative_to(derived):
+            continue  # Model receipts are results, not inputs.
         if (label := _file_label(path, cache_root, config_root)) is not None:
-            files[label] = _file_state(path, cache_root)
+            files[label] = _file_state(path)
     receipts = {k: context.records[k].get("sha256") for k in sorted(recorder.fetched) if k in context.records}
     return dict(
         config={k: _config_value(config, k) for k in sorted(recorder.config_keys)},
@@ -400,7 +400,7 @@ def dependencies_hold(dependencies, context, args):
             return False
     config_root = context.config.get("_directory")
     for label, state in dependencies["files"].items():
-        if _file_state(_resolve_label(label, cache_root, config_root), cache_root) != state:
+        if _file_state(_resolve_label(label, cache_root, config_root)) != state:
             return False
     for module, sha in dependencies.get("code", {}).items():
         if _module_digest(module) != sha:
@@ -546,7 +546,9 @@ class Pipeline:
         code, _ = stage.code()
         read_names = sorted(hashes) if ALL in stage.reads else sorted(k for k in stage.reads if k in hashes)
         inputs = {k: hashes[k] for k in read_names}
-        static = value_hash([REGISTRY_VERSION, self.name, stage.name, stage.version, code, inputs])
+        # A cached recipe can hide a lazy import from the stage's code recorder.
+        scope = getattr(context, "build_cache", None)
+        static = value_hash([REGISTRY_VERSION, self.name, stage.name, stage.version, code, inputs, scope])
         started = time.perf_counter()
         row = dict(
             name=stage.name,
@@ -652,24 +654,30 @@ class StageStore:
         if not directory.is_dir():
             return None
         for deps_path in sorted(directory.glob("*.deps.json"), key=lambda p: -p.stat().st_mtime):
-            deps = json.loads(deps_path.read_text())
-            if not dependencies_hold(deps, context, args):
-                continue
             entry_id = deps_path.name.removesuffix(".deps.json")
             data = directory / f"{entry_id}.json.gz"
-            if not data.is_file():
+            try:
+                receipt = deps_path.read_bytes()
+                packed = data.read_bytes()
+            except FileNotFoundError:
                 continue
-            with gzip.open(data, "rb") as stream:
-                entry = json.load(stream)
-                if geometries := entry.get("relation_wkb"):
-                    from shapely import from_wkb
-                    entry["context"]["cover_fallback_relations"] = {
-                        k: from_wkb(bytes.fromhex(value)) for k, value in geometries.items()
-                    }
-                for key in entry.get("path_slots", []):
-                    entry["slots"][key] = Path(entry["slots"][key])
-                for key in entry.get("context_sets", []):
-                    entry["context"][key] = set(entry["context"][key])
+            # Verify both halves before trusting the dependencies or inflating the payload.
+            if value_hash([static, receipt, packed])[:32] != entry_id:
+                continue
+            deps = json.loads(receipt)
+            if not dependencies_hold(deps, context, args):
+                continue
+            entry = json.loads(gzip.decompress(packed))
+            if geometries := entry.get("relation_wkb"):
+                from shapely import from_wkb
+
+                entry["context"]["cover_fallback_relations"] = {
+                    k: from_wkb(bytes.fromhex(value)) for k, value in geometries.items()
+                }
+            for key in entry.get("path_slots", []):
+                entry["slots"][key] = Path(entry["slots"][key])
+            for key in entry.get("context_sets", []):
+                entry["context"][key] = set(entry["context"][key])
             os.utime(data)
             self.used.append(data)
             return entry, deps, entry_id
@@ -677,9 +685,6 @@ class StageStore:
 
     def save(self, area, stage, static, deps, entry):
         directory = self._directory(area, stage, static)
-        directory.mkdir(parents=True, exist_ok=True)
-        entry_id = value_hash(deps)[:32]
-        data = directory / f"{entry_id}.json.gz"
         # Context fields may contain a set of IDs. Record its type outside the user data.
         sets = [key for key, value in entry["context"].items() if isinstance(value, set)]
         if sets:
@@ -700,18 +705,24 @@ class StageStore:
                 values[key] = str(values[key])
             entry = dict(entry, slots=values, path_slots=paths)
         payload = json.dumps(entry, ensure_ascii=False, allow_nan=False).encode()
-        with tempfile.NamedTemporaryFile(dir=directory, delete=False) as stream:
-            stream.write(gzip.compress(payload, compresslevel=3))
-            temp = Path(stream.name)
-        temp.replace(data)
-        write_json(directory / f"{entry_id}.deps.json", deps)
+        packed = gzip.compress(payload, compresslevel=3, mtime=0)
+        receipt = _canonical(deps) + b"\n"
+        entry_id = value_hash([static, receipt, packed])[:32]
+        data = directory / f"{entry_id}.json.gz"
+        write_bytes(data, packed)
+        write_bytes(directory / f"{entry_id}.deps.json", receipt)
         self.used.append(data)
         return entry_id
 
     def record_run(self, area):
         """Remember the entries this run used; prune keeps the last KEEP_RUNS runs of every area."""
         runs_path = self.root / "runs" / f"{area}.json"
-        runs = json.loads(runs_path.read_text()) if runs_path.is_file() else []
+        try:
+            runs = json.loads(runs_path.read_bytes())
+        except (FileNotFoundError, ValueError):
+            runs = []
+        if not isinstance(runs, list):
+            runs = []
         runs.append([str(p.relative_to(self.root)) for p in self.used])
         write_json(runs_path, runs[-KEEP_RUNS:])
 

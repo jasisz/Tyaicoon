@@ -37,18 +37,23 @@ def digest(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-def write_json(path, value, *, pretty=False):
+def write_bytes(path, data):
+    """Publish a complete file in one rename, even with concurrent writers."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile("w", dir=path.parent, delete=False, encoding="utf-8") as stream:
-        temp = Path(stream.name)
+    stream = tempfile.NamedTemporaryFile(dir=path.parent, delete=False)
+    temp = Path(stream.name)
     try:
-        with temp.open("w", encoding="utf-8") as stream:
-            formatting = {"indent": 2} if pretty else {"sort_keys": True, "separators": (",", ":")}
-            json.dump(value, stream, ensure_ascii=False, allow_nan=False, **formatting)
-            stream.write("\n")
+        with stream:
+            stream.write(data)
         temp.replace(path)
     finally:
         temp.unlink(missing_ok=True)
+
+
+def write_json(path, value, *, pretty=False):
+    formatting = {"indent": 2} if pretty else {"sort_keys": True, "separators": (",", ":")}
+    text = json.dumps(value, ensure_ascii=False, allow_nan=False, **formatting)
+    write_bytes(path, text.encode() + b"\n")
 
 
 # Stands for "every key was read", as the stage cache records a whole-configuration read (stages.ALL).

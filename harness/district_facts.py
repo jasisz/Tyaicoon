@@ -10,8 +10,8 @@ from urllib.parse import urlsplit
 
 from shapely.geometry import shape
 
-from . import city_facts
-from .context import digest
+from . import build_cache, city_facts
+from .context import digest, write_bytes
 from .scene_tiles import Frame
 
 
@@ -43,7 +43,7 @@ def check_files(directory, manifest, *, source_folder=None):
     return files
 
 
-def compile_facts(bundle, scene, config):
+def compile_facts(bundle, scene, config, *, cache=None):
     manifest_path = bundle / "scene.json"
     manifest = json.loads(manifest_path.read_text())
     frame = Frame(manifest["origin"], manifest["tile_size_m"])
@@ -53,6 +53,40 @@ def compile_facts(bundle, scene, config):
     stories = {}
     if file := config.get("stories_file"):
         stories = json.loads((Path(config["_directory"]) / file).read_text())
+    folder = bundle / "facts"
+    if folder.is_symlink():
+        raise ValueError("Unexpected linked facts directory")
+    base = dict(
+        service_date=scene.get("clock", {}).get("date", stamp),
+        scene=dict(
+            origin=manifest["origin"],
+            tile_size_m=manifest["tile_size_m"],
+            sha256=city_facts.scene_digest(manifest_path),
+        ),
+    )
+    if cache:
+        # The scene pointer changes with render tiles. The fact records do not depend on models.
+        facts_key = build_cache.fingerprint(
+            [
+                manifest["origin"],
+                manifest["tile_size_m"],
+                scene["title"],
+                source,
+                stories,
+                scene["buildings"],
+                scene["geography"],
+            ]
+        )
+        previous = build_cache.load(cache / "facts", facts_key)
+        if previous and all(
+            build_cache.matches(folder / ref["file"], ref["sha256"])
+            for ref in [previous["sources"], previous["city"], previous["routes"], *previous["tiles"].values()]
+        ):
+            data = city_facts.encoded(previous | base)
+            write_bytes(folder / "manifest.json", data)
+            city_facts.write_pointer(manifest_path, folder, data, stamp)
+            print(f"Reused {len(previous['tiles'])} fact tiles")
+            return
     sources = {"map": dict(source, licence=source["license"])}
     tiles = defaultdict(dict)
     cards = defaultdict(dict)
@@ -95,18 +129,9 @@ def compile_facts(bundle, scene, config):
             )
     if stories:
         raise ValueError(f"Unmatched story IDs: {sorted(stories)}")
-    base = dict(
-        service_date=scene.get("clock", {}).get("date", stamp),
-        scene=dict(
-            origin=manifest["origin"],
-            tile_size_m=manifest["tile_size_m"],
-            sha256=city_facts.scene_digest(manifest_path),
-        ),
-    )
     city = dict(name=scene["title"], districts={}, cards=dict(version=2, sources=sources, transit={}))
-    folder = bundle / "facts"
-    if folder.is_symlink():
-        raise ValueError("Unexpected linked facts directory")
-    city_facts.write_bundle(folder, base, tiles, {}, {}, city, sources, cards=cards)
+    doc = city_facts.write_bundle(folder, base, tiles, {}, {}, city, sources, cards=cards)
+    if cache:
+        build_cache.save(cache / "facts", facts_key, doc)
     city_facts.write_pointer(manifest_path, folder, (folder / "manifest.json").read_bytes(), stamp)
     print(f"Facts for {sum(map(len, tiles.values()))} objects, {sum(map(len, cards.values()))} stories")

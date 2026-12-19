@@ -4,7 +4,7 @@
 import hashlib
 import json
 
-from .context import digest, write_json
+from .context import digest, write_bytes
 
 
 def store(directory, prefix, value):
@@ -16,7 +16,7 @@ def store(directory, prefix, value):
     filename = f"{prefix}-{checksum[:16]}.json"
     path = directory / filename
     if not path.exists() or digest(path) != checksum:
-        write_json(path, value)
+        write_bytes(path, data)
     return dict(file=filename, sha256=checksum)
 
 

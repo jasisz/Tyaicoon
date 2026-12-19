@@ -23,7 +23,7 @@ from shapely.geometry import LineString, Point, box, mapping, shape
 
 from .atlas_io import read_detail
 from .buildings import _as_polygon
-from .context import ROOT, area, write_json
+from .context import ROOT, area, write_bytes, write_json
 from .geo import METRES_PER_DEGREE_LAT as METRES_LAT, METRES_PER_DEGREE_LON_EQUATOR as METRES_LON_EQUATOR
 
 VERSION = 3
@@ -839,9 +839,25 @@ def store(directory, prefix, value):
     checksum = hashlib.sha256(data).hexdigest()
     name = f"{prefix}-{checksum[:16]}.json"
     path = directory / name
-    if not path.exists() or hashlib.sha256(path.read_bytes()).hexdigest() != checksum:
-        write_json(path, value)
+    if path.is_symlink() or not path.exists() or hashlib.sha256(path.read_bytes()).hexdigest() != checksum:
+        write_bytes(path, data)
     return name, len(data), len(gzip.compress(data, compresslevel=6, mtime=0)), checksum
+
+
+def store_pair(directory, cell, entry, render, props):
+    """Fill one manifest entry and retain the full checksums for the next build."""
+    suffix = f"{cell[0]}-{cell[1]}"
+    name, raw, packed, sha = store(directory, "tile-" + suffix, render)
+    props_name, props_raw, props_packed, props_sha = store(directory, "props-" + suffix, props)
+    entry.update(
+        file=name,
+        bytes=raw,
+        gzip_bytes=packed,
+        props=props_name,
+        props_bytes=props_raw,
+        props_gzip_bytes=props_packed,
+    )
+    return entry, sha, props_sha
 
 
 class Source:
@@ -963,6 +979,7 @@ def export(
     terrain_fallback=None,
     terrain_source_priority=None,
     margin_streets=None,
+    writer=None,
 ):
     """Write a version 3 bundle for one or more version 1 scenes. Returns the manifest.
 
@@ -1407,11 +1424,29 @@ def export(
     ]
     manifest_tiles = []
     terrain_welds = {}
+    order = {fid: i for i, fid in enumerate(rendered)}
+    if writer:
+        writer.start(origin, size)
     for cell in sorted(tiles):
         tile = tiles[cell]
         column, row = cell
         square = frame.square(column, row)
         content = tile["bounds"]
+        terrain = None
+        if city_lattice:
+            terrain = city_lattice.window(union(square, content))
+            terrain["datum_m"] = source_lattices[0].datum_m
+        elif source_lattices:
+            weights = tile["sources"]
+            ground = frame.geographic(union(square, content))
+            candidates = [l for l in source_lattices if l.covers(ground)] or source_lattices
+            lattice = max(candidates, key=lambda l: (weights.get(l.index, 0), -l.index))
+            terrain = lattice.window(ground)
+            terrain["datum_m"] = sources[0].lattice.datum_m if sources[0].lattice else lattice.datum_m
+
+        if writer and (previous := writer.reuse(cell, tile, terrain)):
+            manifest_tiles.append(previous)
+            continue
         context = set()
         queries = [f for f in tile["render"]["geography"] if f["properties"].get("kind") in QUERY_KINDS]
         queries += tile["render"]["vegetation"]
@@ -1443,7 +1478,6 @@ def export(
                 context.add(target)
                 lead = anchor.get(target)
                 context.update(i for i, a in anchor.items() if a == lead and i in owner and owner[i] != cell)
-        order = {fid: i for i, fid in enumerate(rendered)}
         context_features = [dict(rendered[fid], context=True) for fid in sorted(context, key=order.get)]
         # Receivers: the tile's ground square and every segment of its own street-space features.
         receivers = [square] + [
@@ -1459,19 +1493,6 @@ def export(
         lamp_context = sorted(
             (dict(lamp_reach[lid][2], context=True) for lid in lit), key=lambda f: f["order"]
         )
-
-        terrain = None
-        lattices = [s.lattice for s in sources if s.lattice]
-        if city_lattice:
-            terrain = city_lattice.window(union(square, content))
-            terrain["datum_m"] = lattices[0].datum_m
-        elif lattices:
-            weights = tile["sources"]
-            ground = frame.geographic(union(square, content))
-            candidates = [l for l in lattices if l.covers(ground)] or lattices
-            lattice = max(candidates, key=lambda l: (weights.get(l.index, 0), -l.index))
-            terrain = lattice.window(ground)
-            terrain["datum_m"] = sources[0].lattice.datum_m if sources[0].lattice else lattice.datum_m
 
         for section in MERGED_SECTIONS:
             members = [
@@ -1539,20 +1560,12 @@ def export(
         props = {k: v for k, v in tile["props"].items() if v}
         if tile["unrendered"]:
             props["unrendered"] = tile["unrendered"]
-        name, raw, packed, _ = store(directory, f"tile-{column}-{row}", render)
-        props_name, props_raw, props_packed, _ = store(directory, f"props-{column}-{row}", props)
         manifest_tiles.append(
             dict(
                 column=column,
                 row=row,
                 bbox=render["bbox"],
                 content_bounds=render["content_bounds"],
-                file=name,
-                props=props_name,
-                bytes=raw,
-                gzip_bytes=packed,
-                props_bytes=props_raw,
-                props_gzip_bytes=props_packed,
                 counts=dict(
                     buildings=len(render["buildings"]),
                     geography=len(render["geography"]),
@@ -1573,6 +1586,13 @@ def export(
                 ),
             )
         )
+
+        if writer:
+            writer.write(cell, manifest_tiles[-1], render, props)
+        else:
+            store_pair(directory, cell, manifest_tiles[-1], render, props)
+    if writer:
+        writer.finish()
 
     manifest = {
         k: v
@@ -1856,29 +1876,34 @@ def load_bundle(directory):
     return manifest, tiles
 
 
+def merge_tile(render, props, result, architecture):
+    """Merge a decoded tile, including when it has just been checksum-verified."""
+    for section in FEATURE_SECTIONS:
+        records = render.get(section) or []
+        if section in MERGED_SECTIONS:
+            records = (
+                [{k: v for k, v in m.items() if k not in {"start", "count"}} for m in records["members"]]
+                if records
+                else []
+            )
+        for feature in records:
+            assert not feature.get("context")
+            result[section][feature["id"]] = merge_feature(
+                feature, props.get(section, {}).get(feature["id"])
+            )
+    for spec in render["architecture"]:
+        architecture[spec["target"]] = merge(spec, props.get("architecture", {}).get(spec["target"], {}))
+    for section, records in props.get("unrendered", {}).items():
+        result[section].update(records)
+
+
 def reassemble(directory):
     """Merge every tile's render and properties records back into version 1 feature collections."""
     manifest, tiles = load_bundle(directory)
     result = {section: {} for section in FEATURE_SECTIONS}
     architecture = {}
     for _, render, props in tiles:
-        for section in FEATURE_SECTIONS:
-            records = render.get(section) or []
-            if section in MERGED_SECTIONS:
-                records = (
-                    [{k: v for k, v in m.items() if k not in {"start", "count"}} for m in records["members"]]
-                    if records
-                    else []
-                )
-            for feature in records:
-                assert not feature.get("context")
-                result[section][feature["id"]] = merge_feature(
-                    feature, props.get(section, {}).get(feature["id"])
-                )
-        for spec in render["architecture"]:
-            architecture[spec["target"]] = merge(spec, props.get("architecture", {}).get(spec["target"], {}))
-        for section, records in props.get("unrendered", {}).items():
-            result[section].update(records)
+        merge_tile(render, props, result, architecture)
     if "unplaced" in manifest:
         for section, records in json.loads(
             (Path(directory) / manifest["unplaced"]["file"]).read_text()
@@ -1954,8 +1979,9 @@ def supplement_atlas_advertising(sources, atlas):
             )
 
 
-def sources_for(path):
-    scene = json.loads(Path(path).read_text())
+def sources_for(path, scene=None):
+    if scene is None:
+        scene = json.loads(Path(path).read_bytes())
     if scene.get("version") == 1:
         return [Source(scene, 0, scene.get("title"))], {}
     if scene.get("version") == 2 and scene.get("kind") == "street-atlas":
@@ -1971,11 +1997,15 @@ def sources_for(path):
     raise ValueError(f"Cannot export scene version {scene.get('version')} ({scene.get('kind')}) to tiles.")
 
 
-def export_path(scene_path, out, city=DEFAULT_CITY, origin_kind=None, cache=None):
+def export_path(scene_path, out, city=DEFAULT_CITY, origin_kind=None, cache=None, *, primary=None, writer=None):
     """origin_kind "scene": the v1 scene's own bbox centre, exactly as geometryFor projects it (default for a
     single district, so the tiles are geometrically identical to v1); "city": the city configuration origin
     (default for a merged bundle, required there because the districts must share one frame)."""
-    sources, extra = sources_for(scene_path)
+    if primary is None:
+        primary = json.loads(Path(scene_path).read_bytes())
+    sources, extra = sources_for(scene_path, primary)
+    if writer and primary.get("version") != 1:
+        raise ValueError("Incremental tile builds need a single district")
     if not sources:
         raise ValueError("The scene has no version 1 content to tile.")
     origin, size = city_frame(city) if city else (None, TILE_SIZE_M)
@@ -1989,7 +2019,6 @@ def export_path(scene_path, out, city=DEFAULT_CITY, origin_kind=None, cache=None
         origin = [(w + e) / 2, (s + n) / 2]
     elif origin_kind != "city":
         raise ValueError(f"Unknown origin: {origin_kind}")
-    primary = json.loads(Path(scene_path).read_text())
     for key in ("liveTransit", "trafficNetwork", "transitSetbacks"):
         if reference := primary.get(key):
             from shutil import copyfile
@@ -2081,6 +2110,7 @@ def export_path(scene_path, out, city=DEFAULT_CITY, origin_kind=None, cache=None
         terrain_fallback=fallback,
         terrain_source_priority=config.get("terrain_source_priority"),
         margin_streets=margin,
+        writer=writer,
         **extra,
     )
     if margin_report is not None:
