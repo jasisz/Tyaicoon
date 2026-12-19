@@ -41,6 +41,7 @@ def fingerprint(value):
 
 def source_key(folder=ROOT / "harness"):
     """Include lazy imports, data tables, and the runtime that writes geometry and gzip sizes."""
+    # Only the top level: every module and table lives there today. Walk subfolders here if data moves into them.
     files = [(p.name, digest(p)) for p in sorted(folder.iterdir()) if p.suffix in {".py", ".json"}]
     return fingerprint(
         [files, sys.version, shapely.__version__, shapely.geos_version, zlib.ZLIB_RUNTIME_VERSION]

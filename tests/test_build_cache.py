@@ -13,7 +13,7 @@ from unittest.mock import patch
 
 from test_cli import CityCommands
 
-from harness import build_cache
+from harness import build_cache, stages
 from harness.architecture import compile_architecture
 from harness.context import ROOT, digest
 from harness.landmark_generic import GENERIC
@@ -174,6 +174,59 @@ class FactCacheTests(unittest.TestCase):
                 self.assertNotEqual(changed["tiles"], edited["tiles"])
 
 
+class FileDependencyTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name).resolve()
+        for name in ("profile", "sources", "shared", "library"):
+            (self.root / name).mkdir()
+            (self.root / name / "data.json").write_text("{}")
+
+    def record(self, *opened):
+        self.context = SimpleNamespace(
+            cache=self.root / "sources",
+            config={"_directory": str(self.root / "profile")},
+            records={},
+            fetch=lambda key: None,
+        )
+        with stages.Recorder(self.context) as recorder:
+            for path in opened:
+                with open(path) as stream:
+                    stream.read()
+            with open(self.context.reference("../shared/data.json")) as stream:
+                stream.read()
+        return stages.collect_dependencies(recorder, None)
+
+    def rewrite(self, path, text):
+        stat = path.stat()
+        path.write_text(text)
+        os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+
+    def test_source_cache_files_are_never_hashed(self):
+        source = self.root / "sources" / "data.json"
+        with patch.object(stages, "_file_digest", wraps=stages._file_digest) as hashed:
+            dependencies = self.record(source, self.root / "profile" / "data.json")
+            self.assertTrue(stages.dependencies_hold(dependencies, self.context, None))
+            self.assertNotIn(source, [Path(call.args[0]) for call in hashed.call_args_list])
+        self.assertTrue(dependencies["files"]["cache:data.json"].startswith("size:2:mtime:"))
+        stat = source.stat()
+        os.utime(source, ns=(stat.st_atime_ns, stat.st_mtime_ns + 10**9))
+        self.assertFalse(stages.dependencies_hold(dependencies, self.context, None))
+
+    def test_profile_and_catalogue_edits_that_keep_size_and_timestamp_are_seen(self):
+        for name in ("profile", "shared"):
+            path = self.root / name / "data.json"
+            dependencies = self.record(self.root / "profile" / "data.json")
+            self.assertTrue(stages.dependencies_hold(dependencies, self.context, None))
+            self.rewrite(path, "[]")
+            self.assertFalse(stages.dependencies_hold(dependencies, self.context, None))
+
+    def test_only_folders_the_profile_refers_to_are_recorded(self):
+        dependencies = self.record(self.root / "library" / "data.json", self.root / "profile" / "data.json")
+        self.assertEqual(set(dependencies["files"]), {"config:data.json", "config:../shared/data.json"})
+
+
 class DistrictCacheTests(CityCommands):
     def misses(self, name):
         report = json.loads((self.output / name / "stages.json").read_bytes())
@@ -182,12 +235,13 @@ class DistrictCacheTests(CityCommands):
     def test_source_reference_and_frame_changes(self):
         folder = self.root / "profile"
         folder.mkdir()
-        self.cache.mkdir()
-        osm = self.cache / "district.osm"
+        data = self.root / "data"
+        data.mkdir()
+        osm = data / "district.osm"
         sample = ROOT / "examples" / "orchard"
         shutil.copyfile(sample / osm.name, osm)
         config = json.loads((sample / "area.json").read_text())
-        config.update(osm_file="../sources/district.osm", terrain_file="../ground.json", facts=True)
+        config.update(osm_file="../data/district.osm", terrain_file="../ground.json", facts=True)
         profile = folder / "area.json"
         profile.write_text(json.dumps(config))
         grid = dict(bbox=config["bbox"], columns=2, rows=2, source="Synthetic", datum="Local")

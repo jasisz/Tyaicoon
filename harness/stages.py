@@ -5,7 +5,9 @@ A pipeline is an ordered list of stages. Each stage reads and writes named slots
 declares them; `ALL` stands for every public slot (a legacy function that takes the whole scene). The cache key of
 a stage is the hash of its name, version, code (its source and every harness module it imports, transitively),
 the hashes of the slots it reads, and the dependencies it was seen to use while it ran: the configuration keys and
-build arguments it read, and the files it opened (by content digest).
+build arguments it read, and the files it opened. Project and profile files count by content digest, source cache
+files by size and modification time: they are immutable, large and checked by their receipts. A file outside the
+project, the cache and the profile's folder counts only when it lies in a folder the profile refers to.
 A later run is a hit when the key matches and every recorded dependency is unchanged. The hit restores the
 slots the stage wrote, the source receipts it recorded and the context fields it set.
 
@@ -276,6 +278,7 @@ class Recorder:
         self.config_keys = set()
         self.arg_names = set()
         self.files = set()
+        self.catalogues = set()  # folders of the files the profile refers to
         self.fetched = set()
         self.code = CodeRecorder()
 
@@ -304,7 +307,13 @@ class Recorder:
         context.fetch = tracked_fetch
         # A referenced file is recorded when it is opened; resolving its path is not a read of the directory.
         directory = Path(self.config["_directory"]) if "_directory" in self.config else None
-        context.reference = lambda name: directory / name
+
+        def tracked_reference(name):
+            path = directory / name
+            self.catalogues.add(Path(os.path.abspath(path)).parent)
+            return path
+
+        context.reference = tracked_reference
         self.code.__enter__()
         return self
 
@@ -334,21 +343,24 @@ def _config_value(config, key):
     return value_hash(config[key]) if key in config else None
 
 
-def _file_state(path):
+def _file_state(path, cache_root=None):
     path = Path(path)
     if not path.exists():
         return None
+    if cache_root and path.is_relative_to(cache_root):
+        stat = path.stat()  # immutable and checked by its receipt; a city reads gigabytes of these
+        return f"size:{stat.st_size}:mtime:{stat.st_mtime_ns}"
     return _file_digest(path) if path.is_file() else "directory"
 
 
-def _file_label(path, cache_root, config_root=None):
+def _file_label(path, cache_root, config_root=None, catalogues=()):
     path = Path(path)
     if path.is_relative_to(ROOT):
         return "root:" + str(path.relative_to(ROOT))
     if cache_root and path.is_relative_to(cache_root):
         return "cache:" + str(path.relative_to(cache_root))
-    if config_root:
-        # A profile may refer to a catalogue in a sibling directory.
+    # A profile may refer to a catalogue in a sibling directory. Libraries and temporary files are not inputs.
+    if config_root and (path.is_relative_to(config_root) or path.parent in catalogues):
         return "config:" + os.path.relpath(path, config_root)
     return None
 
@@ -378,8 +390,8 @@ def collect_dependencies(recorder, args):
     for path in sorted(recorder.files):
         if derived and Path(path).is_relative_to(derived):
             continue  # Model receipts are results, not inputs.
-        if (label := _file_label(path, cache_root, config_root)) is not None:
-            files[label] = _file_state(path)
+        if (label := _file_label(path, cache_root, config_root, recorder.catalogues)) is not None:
+            files[label] = _file_state(path, cache_root)
     receipts = {k: context.records[k].get("sha256") for k in sorted(recorder.fetched) if k in context.records}
     return dict(
         config={k: _config_value(config, k) for k in sorted(recorder.config_keys)},
@@ -400,7 +412,7 @@ def dependencies_hold(dependencies, context, args):
             return False
     config_root = context.config.get("_directory")
     for label, state in dependencies["files"].items():
-        if _file_state(_resolve_label(label, cache_root, config_root)) != state:
+        if _file_state(_resolve_label(label, cache_root, config_root), cache_root) != state:
             return False
     for module, sha in dependencies.get("code", {}).items():
         if _module_digest(module) != sha:
