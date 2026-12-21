@@ -1,0 +1,1 @@
+Before/after screenshots for the shoreline bank pull request: the bundled Alder Harbor sample (synthetic), with a fictional pond added to its park for two of the views. Left: main (tileBankSkirt), right: this change.
