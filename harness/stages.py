@@ -133,7 +133,13 @@ def _closure(names):
             continue
         seen.add(name)
         if name not in _closures:
-            _closures[name] = _harness_imports(ast.parse(_module_source(name)), module_level=True)
+            try:
+                tree = ast.parse(_module_source(name))
+            except (SyntaxError, ValueError):
+                if not engine_edited():
+                    raise
+                continue  # half written during this build, which stores and looks up nothing any more
+            _closures[name] = _harness_imports(tree, module_level=True)
         queue.extend(_closures[name] - seen)
     return seen
 

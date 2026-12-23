@@ -176,6 +176,41 @@ print(build_cache.cached(root, draw, ["test"], draw))
         self.assertEqual(self.run_with("harness.sample_recipe", self.BLUE), ["#0000ff"])
 
 
+class HalfWrittenModuleTests(unittest.TestCase):
+    def test_a_build_outlives_a_module_that_is_half_written_while_it_runs(self):
+        with tempfile.TemporaryDirectory() as folder:
+            folder = Path(folder).resolve()
+            for part in ("harness", "examples", "deploy"):
+                shutil.copytree(ROOT / part, folder / "engine" / part, ignore=shutil.ignore_patterns("__pycache__"))
+            script = """
+import sys, time
+from harness import cli, context, stages
+started, run = context.STARTED, stages.Recorder.__exit__
+def edit(self, *error):
+    while time.time_ns() <= started + 10**7:
+        pass
+    for path in context.HARNESS.glob("*.py"):
+        # Modules that are loaded already: one that is imported later would really be broken.
+        if f"harness.{path.stem}" in sys.modules and "def half(" not in path.read_text():
+            path.write_text(path.read_text() + "\\ndef half(")
+    return run(self, *error)
+stages.Recorder.__exit__ = edit
+sys.argv = ["city", "build", "harbor", "--output", sys.argv[1]]
+cli.main()
+"""
+            done = subprocess.run(
+                [sys.executable, "-B", "-c", script, str(folder / "out")],
+                cwd=folder / "engine",
+                env=dict(os.environ, CITY_CACHE=str(folder / "cache")),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(done.returncode, 0, done.stderr[-2000:])
+            self.assertIn("edited during this build", done.stderr)
+            self.assertTrue((folder / "out/harbor/scene.json").is_file())
+
+
 class CodeKeyTests(unittest.TestCase):
     """Which edits a cached result survives, on an engine of three modules."""
 
