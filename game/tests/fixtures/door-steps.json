@@ -1,0 +1,7 @@
+[
+{"ring":[[0.0,0.0],[14.0,0.0],[14.0,-9.0],[0.0,-9.0],[0.0,0.0]],"properties":{"use":"residential","height_m":6.4,"floors":2,"fabric":{"family":"plaster","roof":"gabled","door":[0,-4.5],"steps":"out"}},"slope":[0,-0.04],"steps":3,"area":[7.9,0.02,9.6,1.7]},
+{"ring":[[0.0,0.0],[14.0,0.0],[14.0,-9.0],[0.0,-9.0],[0.0,0.0]],"properties":{"use":"residential","height_m":6.4,"floors":2,"fabric":{"family":"plaster","roof":"gabled","door":[0,-4.5],"steps":"right"}},"slope":[0.03,-0.11],"steps":6,"area":[7.9,0.02,11.1,1.1]},
+{"ring":[[0.0,-9.0],[14.0,-9.0],[14.0,0.0],[0.0,0.0],[0.0,-9.0]],"properties":{"use":"residential","height_m":6.4,"floors":2,"fabric":{"family":"plaster","roof":"gabled","door":[0,-4.5],"steps":"left"}},"slope":[-0.03,-0.11],"steps":6,"area":[2.9,0.02,6.1,1.1]},
+{"ring":[[0.0,0.0],[14.0,0.0],[14.0,-9.0],[0.0,-9.0],[0.0,0.0]],"properties":{"use":"residential","height_m":6.4,"floors":2,"fabric":{"family":"plaster","roof":"gabled","door":[0,-4.5],"steps":"down"}},"slope":[0,-0.3],"steps":0,"area":null},
+{"ring":[[0.0,0.0],[14.0,0.0],[14.0,-9.0],[0.0,-9.0],[0.0,0.0]],"properties":{"use":"residential","height_m":6.4,"floors":2,"fabric":{"family":"plaster","roof":"gabled","door":[0,-4.5],"steps":"down"}},"slope":[0,-0.05],"steps":0,"area":null}
+]

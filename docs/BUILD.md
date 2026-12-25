@@ -441,6 +441,18 @@ An ordinary building has one generic door. The `front-doors` stage ([front_doors
 
 Where no wall passes, the door stays in the middle of the longest outer wall, the first of those equally long within 1 cm. The stage writes [`fabric.door`](SCENES.md#district-features) only where the door moves. It leaves out buildings with `apartment_entrances`, the panel blocks with their stairwells, buildings in several parts and those with an architecture model. A wall painting (`wall_art`) also keeps the old door.
 
+#### Steps at a door
+
+The floor of a building is at the highest ground under its outline. Where the ground at the door is more than 15 cm lower, the door keeps its height of up to 2.45 m, and the same stage writes `fabric.steps`:
+
+- `out` is a flight straight out from the door, preferred up to 60 cm. `left` and `right` are flights along the wall as seen from outside, preferred above that. The one with fewer steps wins. Each has a landing of 1.7 × 1.1 m and steps of at most 19 cm. Where the flight or its landing is more than 1 m above the ground there is a plain handrail.
+- Steps never stand in another building, on another wing or on a road or path. The path that ends at the door is the exception.
+- `down` has no steps: the door stands at the ground, below the floor. This is for a floor more than 2.2 m up and for a door with no room for steps.
+
+Under an eave too low for a door of 1.9 m at the floor, the game always draws the door at the ground, as before. Farther tiles leave steps and handrails out. A scene without `fabric.steps` keeps its tall doors. All steps are plain and `Synthetic`.
+
+The [ornaments at the door](#lights-on-homes) hang where the door now is. Schools and kindergartens with their wide lobbies have no steps.
+
 ### Guard reviewed places
 
 A rule that applies everywhere changes every place it reaches, including streets a person has already looked at and accepted. Three guards keep reviewed places from changing by accident. Use them in this order: **declare the reviewed contexts, build or run the refine pass, read the change table, look at the samples, then publish.**

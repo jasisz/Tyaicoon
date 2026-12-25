@@ -2,7 +2,9 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import * as THREE from 'three';
 import {fabricRoof} from '../src/fabric-roofs.js';
-import {ordinaryBuilding} from '../src/building-fabric.js';
+import {readFileSync} from 'node:fs';
+import {appendOrdinaryBuilding, ordinaryBuilding} from '../src/building-fabric.js';
+import {footprintShape} from '../src/footprint-shape.js';
 
 const path = coords => coords.map(([x, y]) => new THREE.Vector2(x, y));
 const outline = path([[0, 0], [24, 0], [24, 16], [0, 16]]);
@@ -133,4 +135,58 @@ test('the detailed building reads the look a city variant and the city defaults 
   const out = {positions: [], uvs: [], colors: []};
   const feature = {id: 'defaults-floors', properties: {height_m: 10, floors: 2, fabric: {family: 'brick', roof: 'gabled', storey_m: 1.8}}};
   assert.equal(wallRows({out, part: appendOrdinaryBuilding(feature, shape, 0, () => 0, out)}), 2, 'mapped storeys still win');
+});
+
+// The build plans the steps at a door (harness/front_doors.py) and the game draws them: the same number, on the same ground.
+test('a door above lower ground keeps its height and gets the steps that the build planned', () => {
+  const leaf = new THREE.Color('#504e46'), stone = ['#b6b3a9', '#918e86'].map(c => new THREE.Color(c));
+  const metal = new THREE.Color('#4d4f4e');
+  const same = (colors, i, c) => Math.abs(colors[i] - c.r) + Math.abs(colors[i + 1] - c.g) + Math.abs(colors[i + 2] - c.b) < 1e-6;
+  const draw = ({ring, slope, properties}, options, steps = properties.fabric.steps) => {
+    const ground = (x, z) => slope[0] * x + slope[1] * z, base = Math.max(...ring.map(p => ground(...p)));
+    const out = {positions: [], uvs: [], colors: []}, doors = [], stones = [], rail = [];
+    appendOrdinaryBuilding({id: 'x', properties: {...properties, fabric: {...properties.fabric, steps}}}, footprintShape([ring], p => p), base, ground, out, [0, 0], options);
+    for (let i = 0; i < out.colors.length; i += 3) {
+      const p = new THREE.Vector3().fromArray(out.positions, i);
+      if (same(out.colors, i, leaf)) doors.push(p.y);
+      if (stone.some(c => same(out.colors, i, c))) stones.push(p);
+      if (same(out.colors, i, metal)) rail.push(p);
+    }
+    return {base, ground, stones, rail, low: Math.min(...doors), high: Math.max(...doors), triangles: out.positions.length / 9};
+  };
+  const cases = JSON.parse(readFileSync(new URL('./fixtures/door-steps.json', import.meta.url)));
+  assert.deepEqual(cases.map(({properties}) => properties.fabric.steps), ['out', 'right', 'left', 'down', 'down']);
+  for (const plan of cases) {
+    const {steps} = plan.properties.fabric, {base, ground, stones, low, high} = draw(plan);
+    assert.ok(Math.abs(high - low - 2.31) < 1e-6, `${steps}: a leaf of ${high - low} m`);
+    const before = draw(plan, {}, null);          // a scene that was built before there were steps
+    assert.ok(before.high - before.low > 2.5 && !before.stones.length);
+    assert.ok(!draw(plan, {dropBelow: 1}).stones.length, 'none from afar');
+    if (steps === 'down') {
+      assert.ok(!stones.length && low < base - .1);
+      continue;
+    }
+    assert.ok(Math.abs(low - base) < 1e-6);
+    const [x0, z0, x1, z1] = plan.area, box = new THREE.Box3().setFromPoints(stones);
+    for (const [found, planned] of [[box.min.x, x0], [box.max.x, x1], [box.max.z, z1]]) assert.ok(Math.abs(found - planned) < .002, `${steps}: ${found}, planned ${planned}`);
+    assert.ok(box.max.y - base < 1e-6);
+    // The top of every step looks up, one for each planned step, none higher above the next than a riser.
+    const tops = [];
+    for (let i = 0; i < stones.length; i += 3) {
+      const [p, q, r] = stones.slice(i, i + 3), normal = q.clone().sub(p).cross(r.clone().sub(p)).normalize();
+      if (Math.abs(normal.y) > .5) { assert.ok(normal.y > .99); tops.push(p.y); }
+      else assert.ok(Math.abs(normal.y) < 1e-6 && normal.z > -.5, 'no step looks at the wall');
+      assert.ok(Math.min(p.y, q.y, r.y) > base - 3 && [p, q, r].every(v => v.y > ground(v.x, v.z) - .6));
+    }
+    const levels = [...new Set(tops.map(y => y.toFixed(4)))].map(Number).sort((a, b) => b - a);
+    assert.equal(levels.length, plan.steps, steps);
+    for (let i = 1; i < levels.length; i++) assert.ok(levels[i - 1] - levels[i] <= .1901 && levels[i - 1] > levels[i]);
+  }
+  // A flight higher than a metre has a handrail, above the steps and nowhere else. So has a short one from a landing that is higher.
+  assert.equal(draw(cases[0]).rail.length, 0);
+  assert.equal(draw({...cases[0], slope: [.1, -.07]}, {}, 'right').rail.length, 3 * 24);
+  const [plan] = cases, {base, rail, stones, ground} = draw({...plan, slope: [0, -.16]}, {}, 'left');
+  const steps = new THREE.Box3().setFromPoints(stones), along = new THREE.Box3().setFromPoints(rail);
+  assert.ok(rail.length === 3 * 24 && Math.abs(along.max.y - base - .975) < 1e-6);
+  assert.ok(along.min.x > steps.min.x - .03 && along.max.x < steps.max.x && along.max.z < steps.max.z && rail.every(p => p.y > ground(p.x, p.z)));
 });

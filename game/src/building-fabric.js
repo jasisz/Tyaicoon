@@ -98,6 +98,65 @@ function doorWall(spans, ring, door) {
   return best;
 }
 
+// Plain steps from the floor behind a door down to the ground, as harness/front_doors.py chose them: a landing at the door, then a
+// flight straight out or along the wall to the left or right as seen from outside. Every step is a block without the
+// faces that the wall or the step above it hides.
+const stepRiser = .19, stepTread = .3, landingDepth = 1.1, stepWidth = 1.7, mostSteps = 12, railFrom = 1, railHeight = .95, railWidth = .05;
+function doorSteps(side, spot, outside, floor, elevation, vertex) {
+  const sign = side === 'left' ? 1 : side === 'right' ? -1 : 0;
+  // `outside` turned by a quarter: to the left as seen from outside, in the plane with north up.
+  const along = new THREE.Vector2(outside.y, -outside.x).multiplyScalar(sign || 1);
+  const at = (s, d) => spot.clone().addScaledVector(along, s).addScaledVector(outside, d);
+  const ground = p => elevation(p.x, -p.y);
+  let count = 1, foot;
+  for (; ; count++) {
+    const far = (count - 1) * stepTread;
+    foot = ground(sign ? at(stepWidth / 2 + far, landingDepth / 2) : at(0, landingDepth + far));
+    if ((floor - foot) / count <= stepRiser || count === mostSteps) break;
+  }
+  const top = new THREE.Color('#b6b3a9'), face = new THREE.Color('#918e86'), up = new THREE.Vector3(0, 0, 1);
+  // Corners in order around the face, turned so that it looks along `look` (x, north, up).
+  function quad(corners, look, color) {
+    const [p, q, r] = corners.map(([xy, y]) => new THREE.Vector3(xy.x, xy.y, y));
+    const order = q.sub(p).cross(r.sub(p)).dot(look) > 0 ? [0, 1, 2, 0, 2, 3] : [0, 2, 1, 0, 3, 2];
+    for (const i of order) vertex(corners[i][0], corners[i][1], 0, 0, color);
+  }
+  function block(s0, s1, d0, d1, y, joined = false) {
+    const corners = [at(s0, d0), at(s1, d0), at(s1, d1), at(s0, d1)], low = Math.min(...corners.map(ground), foot) - .15;
+    quad(corners.map(p => [p, y]), up, top);
+    for (const [i, j, look] of [[3, 2, outside], [1, 2, along], ...(joined ? [] : [[0, 3, along.clone().negate()]])]) {
+      quad([[corners[i], low], [corners[j], low], [corners[j], y], [corners[i], y]], new THREE.Vector3(look.x, look.y, 0), face);
+    }
+  }
+  block(-stepWidth / 2, stepWidth / 2, 0, landingDepth, floor);
+  for (let i = 1; i < count; i++) {
+    const y = floor - i * (floor - foot) / count, from = (i - 1) * stepTread;
+    if (sign) block(stepWidth / 2 + from, stepWidth / 2 + from + stepTread, 0, landingDepth, y, true);
+    else block(-stepWidth / 2, stepWidth / 2, landingDepth + from, landingDepth + from + stepTread, y);
+  }
+  // Where the flight or a corner of the landing is more than a metre above the ground there is a plain handrail: along the open
+  // sides of the landing and down the flight.
+  if (floor - Math.min(foot, ...[-1, 1].map(s => ground(at(s * stepWidth / 2, landingDepth)))) <= railFrom) return;
+  const metal = new THREE.Color('#4d4f4e'), far = (count - 1) * stepTread, end = floor - far / stepTread * (floor - foot) / count;
+  const s1 = stepWidth / 2 - railWidth, d1 = landingDepth - railWidth, wide = new THREE.Vector3(along.x, along.y, 0), front = new THREE.Vector3(outside.x, outside.y, 0);
+  const rows = sign ? [[[-s1, .1, floor], [-s1, d1, floor], [s1, d1, floor], [s1 + far, d1, end]]]
+    : [-s1, s1].map(x => [[x, .1, floor], [x, d1, floor], [x, d1 + far, end]]);
+  // A bar is two crossed plates, so that it has a width from everywhere.
+  function bar(p, q, plates) {
+    for (const plate of plates) {
+      const w = plate.clone().multiplyScalar(railWidth / 2);
+      quad([p.clone().sub(w), q.clone().sub(w), q.clone().add(w), p.clone().add(w)].map(v => [new THREE.Vector2(v.x, v.y), v.z]), up, metal);
+    }
+  }
+  for (const row of rows) {
+    const feet = row.map(([s, d, y]) => new THREE.Vector3(at(s, d).x, at(s, d).y, y)), hands = feet.map(p => p.clone().setZ(p.z + railHeight));
+    for (let i = 1; i < row.length; i++) {
+      bar(feet[i], hands[i], [wide, front]);
+      bar(hands[i - 1], hands[i], [up, row[i][0] === row[i - 1][0] ? wide : front]);
+    }
+  }
+}
+
 // Appends one footprint's walls and roof to shared output arrays and returns the vertex ranges it
 // wrote: walls are [start, wallEnd), the roof and its fittings [wallEnd, end). Normals are not written;
 // the geometry is non-indexed, so computeVertexNormals gives face normals, except on irregular hip
@@ -260,8 +319,14 @@ export function appendOrdinaryBuilding(feature, shape, base, elevation, out = {p
     // A shopfront's door bay is the middle of its three-bay texture repeat: the bay nearest the middle that is one in three.
     const doorBay = shop ? Math.min(bays - 1, Math.max(0, Math.round(((bays - 1) / 2 - 1) / 3) * 3 + 1)) : Math.floor(bays / 2);
     const center = a.clone().lerp(b, (doorBay + 0.5) / bays);
-    const threshold = elevation(center.x, -center.y);
-    const head = Math.min(wallTop, base + 2.45);
+    // Where the ground is lower than the floor, the build says how the door is reached: over steps, or at the ground.
+    // Under an eave too low for a door at the floor it is a hatch down to the ground.
+    const lintel = Math.min(wallTop, base + 2.45), low = elevation(center.x, -center.y);
+    const steps = !['out', 'left', 'right', 'down'].includes(fabric.steps) ? null : lintel - base < 1.9 ? 'down' : fabric.steps, down = steps === 'down';
+    const threshold = steps && !down ? base : low, floor = down ? low : base;
+    const head = Math.min(wallTop, floor + 2.45);
+    // The frame of a low door covers the window it stands in, up to where the frame of any other door ends.
+    const frame = head > base + .9 ? lintel : head;
     function door(width, bottom, top, offset, color) {
       if (width < dropBelow) return;
       const c = center.clone().addScaledVector(outside, offset);
@@ -279,9 +344,10 @@ export function appendOrdinaryBuilding(feature, shape, base, elevation, out = {p
       for (const [p,q] of [[left,frontL],[frontL,frontR],[frontR,right]]) quad(p,q,head,head,top,top,shade);
       door(width*.68, threshold, head, .04, '#526b70');
     }
-    door(1.65, threshold, head, 0.055, '#c6bbab');
+    door(1.65, threshold, frame, 0.055, '#c6bbab');
     door(1.32, threshold, head - 0.14, 0.065, '#504e46');
-    door(0.94, base + 1.0, head - 0.32, 0.075, '#697e7c');
+    door(0.94, (head < lintel ? floor : base) + 1.0, head - 0.32, 0.075, '#697e7c');
+    if (steps && !down && dropBelow <= .3) doorSteps(steps, center, outside, base, elevation, vertex);
   }
   if (!roofGrid && family === 'panel' && widest && levels > 1 && 0.85 >= dropBelow) {
     const longest = widest[2];

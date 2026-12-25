@@ -114,7 +114,7 @@ def wall_top(polygon, props):
 def door_of(polygon, props, foot, ground):
     """(left end of the threshold, right end, height of the door, unit normal pointing out) as seen from outside, each end as
     (x, height, z), or None where the game draws no door of a home or a very low one. `foot` is the height the building stands
-    on and `ground(x, z)` that of the terrain, where the door starts."""
+    on and `ground(x, z)` that of the terrain. The door starts there, or at the foot when it has steps."""
     fabric = props["fabric"]
     if fabric.get("family") not in PANES or fabric["family"] == "shopfront" or fabric.get("apartment_entrances"):
         return None
@@ -128,6 +128,10 @@ def door_of(polygon, props, foot, ground):
     low, top = ground(x, z), foot + min(wall_top(polygon, props), DOOR_TOP_M)
     if top - max(low, foot) < LOW_M:
         return None
+    if fabric.get("steps") == "down":
+        top = min(foot + wall_top(polygon, props), low + DOOR_TOP_M)
+    elif fabric.get("steps"):
+        low = foot
     turn = 1 if polygon.exterior.is_ccw else -1
     left, right = ((x + s * along[0], low, z + s * along[1]) for s in (turn * DOOR_M / 2, -turn * DOOR_M / 2))
     return left, right, top - low, (turn * along[1], -turn * along[0])
@@ -327,7 +331,8 @@ def ornament_of(town, index, things, roll):
     part, y = 0.5, a[1]
     if thing == "wreath":                   # in the middle of the pane
         part, top = 0.5 * WREATH_M / DOOR_M, y + high
-        y, high = (town.foot(town.polygons[index]) + 1 + top - 0.32 - WREATH_M) / 2, WREATH_M
+        floor = y if town.features[index]["properties"]["fabric"].get("steps") else town.foot(town.polygons[index])
+        y, high = (floor + 1 + top - 0.32 - WREATH_M) / 2, WREATH_M
     ends = ([a[k] + s * (b[k] - a[k]) for k in range(3)] for s in (0.5 - part, 0.5 + part))
     left, right = ((x + 0.1 * out[0], y, z + 0.1 * out[1]) for x, _, z in ends)
     return [(left, right, high, DOOR_THINGS[thing])]

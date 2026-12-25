@@ -493,12 +493,13 @@ def education(context, s, args):
     s.absorb(scene)
 
 
-@stage("front-doors", version=1, reads=("bbox", "buildings", "geography"), writes=("buildings",),
-       attributes={"fabric.door": ("Derived", "a wall that faces the nearest road, where the longest wall does not")})
+@stage("front-doors", version=2, reads=("bbox", "buildings", "geography", "terrain"), writes=("buildings",),
+       attributes={"fabric.door": ("Derived", "a wall that faces the nearest road, where the longest wall does not"),
+                   "fabric.steps": ("Synthetic", "steps at a door whose floor is higher than the ground before it")})
 def front_doors(context, slots, args):
-    from .front_doors import turn_doors
+    from .front_doors import set_steps, turn_doors
 
-    print(f"Front doors: {turn_doors(slots)} turned to a road")
+    print(f"Front doors: {turn_doors(slots)} turned to a road, steps {dict(sorted(set_steps(slots).items()))}")
 
 
 @stage(

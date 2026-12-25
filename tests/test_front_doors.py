@@ -5,9 +5,11 @@ import unittest
 
 from harness import festive_homes as homes
 from harness import front_doors as doors
+from harness.context import ROOT
 from harness.geo import LocalFrame
 
 FRAME = LocalFrame([0, 0])
+FIXTURE = ROOT / "game/tests/fixtures/door-steps.json"
 BOX = [(0, 0), (14, 0), (14, 9), (0, 9)]
 
 
@@ -131,6 +133,88 @@ class FrontDoorTests(unittest.TestCase):
         self.assertGreater(out[1] * a[2] + out[0] * a[0], 9)            # on the side the door looks to
         self.assertTrue(min(a[0], b[0]) < left[0] < max(a[0], b[0]))
         self.assertGreater(a[1] - long, left[1] + high)                 # and they end above it
+
+
+def slope(building, gx, gy, *roads):
+    """A scene on ground that rises by gx metres for each metre east and gy for each metre north, 0 in the middle."""
+    built, n = scene([building], *roads), 41
+    west, south, east, north = built["bbox"]
+    at = lambda c, r: FRAME.project(west + (east - west) * c / (n - 1), north - (north - south) * r / (n - 1))  # noqa: E731
+    built["terrain"] = dict(bbox=built["bbox"], columns=n, rows=n, elevations=[gx * x - gy * z for r in range(n) for c in range(n) for x, z in (at(c, r),)])
+    return built
+
+
+def flights():
+    """Doors above sloping ground with the steps that the build plans for them. The game draws the same ones
+    (game/tests/building-fabric.test.js)."""
+    out = []
+    for corners, gx, gy, roads in ((BOX, 0, 0.04, ()), (BOX, 0.03, 0.11, ()), (BOX[::-1], -0.03, 0.11, ()), (BOX, 0, 0.3, ()), (BOX, 0, 0.05, (street(-1),))):
+        building = house(corners)
+        built = slope(building, gx, gy, *roads)
+        fabric = building["properties"]["fabric"]
+        fabric["door"] = [0, -4.5]
+        doors.set_steps(built)
+        ground = lambda x, z: gx * x - gy * z  # noqa: B023, E731
+        ring = [FRAME.project(*c) for c in building["geometry"]["coordinates"][0]]
+        spot = doors.door_spot("plaster", doors.walls_of(ring)[doors.door_wall(ring, fabric["door"])])
+        made = fabric["steps"] != "down" and doors.flight(spot, (0, 1), fabric["steps"], max(ground(*p) for p in ring), ground)
+        out.append(dict(ring=[[round(v, 6) for v in p] for p in ring], properties=building["properties"], slope=[gx, -gy],
+                        steps=made[1] if made else 0, area=[round(v, 3) for v in made[0].bounds] if made else None))
+    return out
+
+
+class DoorStepTests(unittest.TestCase):
+    def steps(self, gy, *roads, others=(), corners=BOX, gx=0.0):
+        building = house(corners)
+        building["properties"]["fabric"]["door"] = [0, -4.5]
+        built = slope(building, gx, gy, *roads)
+        built["buildings"]["features"] += others
+        doors.set_steps(built)
+        return building["properties"]["fabric"].get("steps")
+
+    def test_a_door_near_the_ground_has_no_steps_and_a_high_one_a_flight_along_the_wall(self):
+        self.assertIsNone(self.steps(0.01))
+        self.assertIsNone(self.steps(-0.1))                       # the door is on the high side
+        self.assertEqual(self.steps(0.04), "out")
+        self.assertIn(self.steps(0.11), ("left", "right"))
+        self.assertEqual((self.steps(0.11, gx=0.03), self.steps(0.11, gx=-0.03)), ("right", "left"))      # to the higher ground
+        self.assertEqual(self.steps(0.3), "down")                 # nobody climbs to 2.7 m
+
+    def test_steps_keep_off_roads_and_neighbours_but_not_off_the_path_to_the_door(self):
+        self.assertEqual(self.steps(0.05, street(-3)), "down")
+        self.assertEqual(self.steps(0.05, street(-6)), "out")
+        self.assertEqual(self.steps(0.05, others=[house(BOX, 0, -9.9)]), "down")
+        self.assertEqual(self.steps(0.05, road((8, -1.2), (8, -30), kind="path")), "out")
+        self.assertEqual(self.steps(0.05, street(-1.5, kind="path")), "down")
+
+    def test_the_flights_are_those_the_game_is_tested_with(self):
+        self.assertEqual(flights(), json.loads(FIXTURE.read_text()))
+
+    def test_ornaments_know_where_the_door_is(self):
+        for gy, *roads in ((0.05,), (0.05, street(-3)), (0.3,)):
+            building = house(BOX)
+            fabric = building["properties"]["fabric"]
+            fabric["door"] = [0, -4.5]
+            built = slope(building, 0, gy, *roads)
+            before = homes.Town(built).door(0)
+            doors.set_steps(built)
+            town = homes.Town(built)
+            left, right, high, _ = town.door(0)
+            floor, low = town.foot(town.polygons[0]), town.ground((left[0] + right[0]) / 2, 0)
+            self.assertAlmostEqual(before[2], floor + 2.45 - low, places=2)          # the tall door of an older scene
+            self.assertAlmostEqual(high, 2.45)
+            self.assertAlmostEqual(left[1], floor if fabric["steps"] == "out" else low, places=2)
+            wreath, = homes.ornament_of(town, 0, dict(wreath=1), lambda question: 0)
+            self.assertAlmostEqual(wreath[0][1], left[1] + (1 + 2.45 - 0.32 - homes.WREATH_M) / 2)      # in the middle of the pane
+
+    def test_a_hatch_under_a_low_eave_stays_without_an_ornament(self):
+        building = house(BOX)
+        building["properties"].update(height_m=2, floors=1)
+        building["properties"]["fabric"]["roof"] = "flat"
+        built = slope(building, 0, -0.01, street(-20))
+        doors.turn_doors(built)
+        doors.set_steps(built)
+        self.assertIsNone(homes.Town(built).door(0))
 
 
 if __name__ == "__main__":
