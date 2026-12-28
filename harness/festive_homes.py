@@ -1,18 +1,19 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Lights on ordinary homes: strings along the roof, icicles under its eaves, things in the windows and at the door, and lights on
-the balconies of apartment blocks (docs/BUILD.md, Lights on homes).
+"""Lights on ordinary homes: strings along the roof, icicles under its eaves, things in the windows and at the door, a lit tree in
+the garden, and lights on the balconies of apartment blocks (docs/BUILD.md, Lights on homes).
 
 A neighbourhood says how common they are, what they are and in which colours. Which home has them is invented: it follows from a
 seed and the building's id and says nothing about the people who live there. The strings hang on the roof that the game draws for
 the building (game/src/fabric-roofs.js) and the things stand inside the panes of its walls and on its door (building-fabric.js,
-fabric-materials.js), so there is nothing to place by hand."""
+fabric-materials.js), and a lit tree is one that the scene has (vegetation.js), so there is nothing to place by hand."""
 
 import hashlib
 import math
 from collections import defaultdict
+from functools import cache, cached_property
 
-from shapely import STRtree, affinity
-from shapely.geometry import LineString, Point, Polygon
+from shapely import STRtree, affinity, shortest_line
+from shapely.geometry import LineString, Point, Polygon, shape
 
 from .city_roofs import CROSS_SECTIONS, ENVELOPES, Frame, rise_for, roof_mesh
 from .decorations import fields, number, points
@@ -47,8 +48,15 @@ ICICLE_M, ICICLE_ROOM_M = (0.35, 0.8), 0.3
 # balconies, not of the blocks, since each flat decides for itself. A study without `balconies` has none.
 BALCONY_THINGS = ("string", "curtain")
 BALCONIES = dict(share=0.12, things=dict(string=3, curtain=2))
-PLACES = dict(windows=(WINDOWS, WINDOW_THINGS), doors=(DOORS, DOOR_THINGS), icicles=(ICICLES, ()), balconies=(BALCONIES, BALCONY_THINGS))
-DEFAULTS = dict(share=0.4, things=dict(eaves=5, gable=3, outline=1), palettes=dict(warm=9, amber=3, cool=2, mixed=3), windows=None, doors=None, icicles=None, balconies=None)
+# A lit tree in the garden, one for a home. The share is that of the homes that have a tree for it. A study without `gardens` has none.
+GARDENS = dict(share=0.2)
+# It stands at most GARDEN_M from the wall and is small enough to reach its top. KERB_M from a carriageway, or VERGE_M from a drive
+# or a path, begins what may belong to a home. On land under PUBLIC tags, or with a cover that is not in GROUNDS, no tree is lit.
+GARDEN_M, TREE_M, KERB_M, VERGE_M = 10, (1.5, 9), 4, 1
+GROUNDS = {"lawn", "meadow", "scrub", "earth"}
+PUBLIC = {"park", "golf_course", "recreation_ground", "village_green", "cemetery", "orchard", "farmland"}
+PLACES = dict(windows=(WINDOWS, WINDOW_THINGS), doors=(DOORS, DOOR_THINGS), icicles=(ICICLES, ()), balconies=(BALCONIES, BALCONY_THINGS), gardens=(GARDENS, ()))
+DEFAULTS = dict(share=0.4, things=dict(eaves=5, gable=3, outline=1), palettes=dict(warm=9, amber=3, cool=2, mixed=3), windows=None, doors=None, icicles=None, balconies=None, gardens=None)
 # How the game draws an ordinary wall: the width of a bay in metres (bayWidths), then the glass in 128ths of a bay and of a storey:
 # width, distance from the top, height (paintFacade). Where BALCONY is set, every third bay has a balcony or a box, and is left
 # out. Its glass starts that many 128ths of a storey higher.
@@ -233,6 +241,57 @@ def railings(polygon, props):
                 yield left, right, out, f"balcony {k} {bay} {floor}"
 
 
+def chance(text, more=0):
+    """The random numbers that the game draws from a text (hash and random in vegetation.js)."""
+    n = 2166136261
+    for c in text:
+        n = (n ^ ord(c)) * 16777619 % 2**32
+    n += more
+    while True:
+        n = (n * 1664525 + 1013904223) % 2**32
+        yield n / 2**32
+
+
+@cache
+def limbs():
+    """The limbs of a bare tree as three points each, (x, height, z, radius) in a crown 1 m wide and 1 m high (scaffold)."""
+    rolls, start, rows = chance("dead", 9), 0.34 * 0.7, []
+    for i in range(16):
+        angle, u = i * 2.399963 + next(rolls) * 0.25, i / 18
+        y, radius = start + (0.85 - start) * u, 0.35 * (0.64 + 0.36 * math.sin(math.pi * u))
+        end = min(0.89, y + 0.095 + 0.06 * next(rolls))
+        next(rolls), next(rolls)            # its twigs
+        v, turn = min(0.96, max(0.05, (end - 0.34) / 0.66)), angle + 0.13
+        leafy = 0.5 * (0.93 + 0.07 * math.cos(5 * turn + v * 4) + 0.04 * math.sin(turn * 3 - v * 7)) * math.sin(math.pi * v) ** 0.53
+        far = min(radius, 0.64 * leafy)
+        rows.append([(0.014 * u, y, 0.009 * u, 0.015 * (1 - u * 0.7)),
+                     (math.cos(angle) * radius * 0.48, y + 0.055, math.sin(angle) * radius * 0.48, 0.008),
+                     (math.cos(turn) * far, end, math.sin(turn) * far, 0.002)])
+    return rows
+
+
+def spiral(turns, steps=6):
+    """A string around a conifer from bough to bough, as points like those of limbs(). The cone runs between the tips of its boughs
+    and the hollows between them, for the full crown as well as for the simpler one that the game draws from farther away."""
+    for k in range(turns * steps + 1):
+        u, angle = 0.14 + 0.82 * k / (turns * steps), 2 * math.pi * k / steps
+        radius = 0.03 + 0.34 * (1 - u)
+        yield math.cos(angle) * radius, 0.19 + 0.81 * u, math.sin(angle) * radius, 0
+
+
+def tree_strings(tree, x, y, z):
+    """The strings on a tree that stands at (x, y, z) as (a, b), on the crown that the game draws for it (sizeTree)."""
+    props, rolls = tree["properties"], chance(tree["id"])
+    high, wide, turn = props["height_m"], props["crown_diameter_m"], 2 * math.pi * next(rolls)
+    deep, cos, sin = wide * (0.88 + 0.18 * next(rolls)), math.cos(turn), math.sin(turn)
+    lines = [list(spiral(min(5, max(3, round(0.7 * high)))))] if props["form"] == "conifer" else limbs()
+    for line in lines:
+        # On top of the limb, since the middle of the wood would hide the bulbs.
+        spots = [(x + cos * wide * a + sin * deep * c, y + high * b + (wide * r + 0.02 if r else 0), z - sin * wide * a + cos * deep * c)
+                 for a, b, c, r in line]
+        yield from zip(spots, spots[1:])
+
+
 class Town:
     """The buildings and roads of a scene in metres east (x) and south (z) of its middle."""
 
@@ -252,6 +311,7 @@ class Town:
         self.roads = [LineString(self._rings([f["geometry"]["coordinates"]])[0]) for f in scene["geography"]["features"]
                       if f["properties"].get("kind") == "road" and (f.get("geometry") or {}).get("type") == "LineString"]
         self.near_buildings, self.near_roads = STRtree(self.polygons), STRtree(self.roads)
+        self.scene = scene
         self.terrain = scene.get("terrain") or {}
         heights = self.terrain.get("elevations") or []
         self.datum = next((z for z in heights if z is not None and math.isfinite(z)), 0) if heights else None
@@ -287,6 +347,39 @@ class Town:
         if not self.is_residential(index) or props["fabric"].get("family") not in RAILINGS:
             return []
         return [row for row in railings(self.polygons[index], props) if all(self.in_the_open(index, *row[:3], away) for away in (0.5, 3, 6))]
+
+    @cached_property
+    def gardens(self):
+        """{index of a building: [(tree, x, z)]}: the small living trees beside it, each with the building it is nearest to. A tree on
+        a street, on public land or behind a road or path is left out, and so is one that grows into the wall. The map seldom
+        has the fences: a tree between two homes goes to the nearer one."""
+        found, ways, verges, elsewhere = defaultdict(list), [], [], []
+        for feature in self.scene["geography"]["features"]:
+            props, geometry = feature["properties"], feature.get("geometry") or {}
+            if props.get("kind") in ("road", "path", "bridge") and geometry.get("type") == "LineString" and not props.get("tunnel"):
+                ways.append(LineString(self._rings([geometry["coordinates"]])[0]))
+                drive = props["kind"] == "path" or props.get("highway") in ("service", "track")
+                verges.append(ways[-1].buffer((props.get("width") or 5) / 2 + (VERGE_M if drive else KERB_M)))
+        for feature in (self.scene.get("land_cover") or {}).get("features", ()):
+            props = feature["properties"]
+            if props.get("cover") not in GROUNDS or (props.get("sourceTag") or "").split("=")[-1] in PUBLIC:
+                parts = getattr(shape(feature["geometry"]), "geoms", [shape(feature["geometry"])])
+                elsewhere += [Polygon(*self._rings([part.exterior.coords, *(hole.coords for hole in part.interiors)])) for part in parts]
+        lines, taken = STRtree(ways), STRtree([*verges, *elsewhere])
+        for tree in (self.scene.get("vegetation") or {}).get("features", ()):
+            props = tree["properties"]
+            high, wide = props.get("height_m") or 0, props.get("crown_diameter_m") or 0
+            if (props.get("kind") != "tree" or props.get("form") in (None, "dead", "stump") or not wide or not TREE_M[0] <= high <= TREE_M[1]
+                    or props.get("tunnel") or props.get("indoor") or props.get("location") == "underground"):
+                continue
+            spot = Point(self.frame.project(*tree["geometry"]["coordinates"][:2]))
+            near = [(self.polygons[i].distance(spot), self.features[i]["id"], i) for i in self.near_buildings.query(spot, predicate="dwithin", distance=GARDEN_M)]
+            if not near or min(near)[0] < 0.35 * wide or len(taken.query(spot, predicate="within")):
+                continue
+            index = min(near)[2]
+            if not len(lines.query(shortest_line(self.polygons[index], spot), predicate="intersects")):
+                found[index].append((tree, spot.x, spot.y))
+        return found
 
     def windows(self, index):
         """The panes of a home that face the street, in the open and large enough for a thing. A flat panel or rendered building over
@@ -412,6 +505,19 @@ def ornament_of(town, index, things, roll):
     return [(left, right, high, DOOR_THINGS[thing])]
 
 
+def garden_of(town, index, palette, roll):
+    """(a, b, 0, look) of the strings on one tree in the garden of a home. The tree with the lowest roll has them, so a tree that the
+    map adds or loses elsewhere in the garden seldom moves the lights."""
+    trees = town.gardens.get(index, ())
+    if not trees:
+        return
+    tree, x, z = min(trees, key=lambda row: roll(f"tree {row[0]['id']}"))
+    gap = (0.16, 0.22, 0.34)[int(3 * roll("gap in the garden"))]
+    for k, (a, b) in enumerate(tree_strings(tree, x, town.ground(x, z), z)):
+        size = math.dist(a, b)              # whole bulbs, and enough of them for all four colours of a palette
+        yield a, b, 0, [palette, max(6, round(100 * size / max(4, round(size / gap)))), int(256 * roll(f"garden {k}"))]
+
+
 def balconies_of(town, index, rules, roll):
     """(a, b, 0, look) of the lights on the balconies of a building. Each balcony has a thing, colours and a roll of its own."""
     foot, colours = town.foot(town.polygons[index]), list(PALETTES)
@@ -452,7 +558,7 @@ def compile_homes(spec, scene, name):
         spot = polygon.representative_point()
         rules = next((rules for zone, rules in zones if zone.covers(spot)), base)
         if not town.is_home(index):         # a building of flats: nothing but its balconies
-            rules = dict(rules, share=0, windows=None, doors=None, icicles=None)
+            rules = dict(rules, share=0, windows=None, doors=None, icicles=None, gardens=None)
         roll = lambda question: dice(seed, feature["id"], question)  # noqa: B023, E731  used within this turn only
         palette, strings, things, doors, icicles = list(PALETTES).index(ranking(rules["palettes"], roll)[0]), [], [], [], []
         if roll("lights") < rules["share"]:
@@ -465,6 +571,8 @@ def compile_homes(spec, scene, name):
             doors = [(a, b, high, [palette, thing, int(256 * roll("door"))]) for a, b, high, thing in ornament_of(town, index, rules["doors"]["things"], roll)]
         if rules["icicles"] and roll("icicles") < rules["icicles"]["share"]:
             icicles = [(a, b, 0, [palette, -round(100 * long), int(256 * roll(f"icicles {k}"))]) for k, (a, b, long) in enumerate(icicles_of(town, index, roll))]
+        if rules["gardens"] and roll("garden") < rules["gardens"]["share"]:
+            strings += garden_of(town, index, palette, roll)
         for row in balconies_of(town, index, rules, roll) if rules["balconies"] else ():
             (strings if row[3][1] > 0 else icicles).append(row)
         for rows, more in zip(cells[round(spot.x / CELL_M), round(spot.y / CELL_M)], (strings, things, doors, icicles)):

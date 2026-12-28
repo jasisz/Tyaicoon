@@ -42,6 +42,15 @@ def balconies(spec, features, **more):
     return strings(dict(share=0, balconies=spec), features, **more) | strings(dict(share=0, balconies=spec), features, "icicles", **more)
 
 
+def gardens(spec, features, trees, **more):
+    return strings(dict(share=0, gardens=spec), features, vegetation=dict(features=trees), **more)
+
+
+def tree(number, x, y, form="birch", height=5, crown=2, **more):
+    return dict(type="Feature", id=f"tree-{number}", geometry=dict(type="Point", coordinates=[x * METRE, y * METRE]),
+                properties=dict(kind="tree", form=form, height_m=height, crown_diameter_m=crown, **more))
+
+
 ROW = [house(k, -390 + 19 * k, 12) for k in range(40)]
 
 
@@ -274,6 +283,55 @@ class FestiveHomesTests(unittest.TestCase):
         self.assertTrue(homes.has_plant([(0, 0), (60, 0), (60, 12), (0, 12)]))
         self.assertFalse(homes.has_plant([(0, 0), (60, 0), (60, 6), (0, 6)]))
 
+    def test_one_tree_of_a_garden_is_chosen_and_the_rest_stays_as_it_was(self):
+        trees = [tree(f"{k}-{i}", -384 + 19 * k + 4 * i, 25) for k in range(40) for i in range(2)]
+        lit = [gardens(dict(share=share), ROW, trees) for share in (0, 0.3, 1)]
+        self.assertEqual(lit[0], set())
+        self.assertTrue(lit[1] < lit[2])
+        self.assertEqual(len(lit[2]), 40 * 32)          # one of the two, with two strings on each of its 16 limbs
+        self.assertEqual(lit[2], gardens(dict(share=1), ROW[::-1], trees[::-1]))
+        # A tree that the map adds takes over some gardens and leaves the others as they are.
+        more = gardens(dict(share=1), ROW, [*trees, *(tree(f"new-{k}", -388 + 19 * k, 25) for k in range(40))])
+        self.assertTrue(20 * 32 < len(more & lit[2]) < 34 * 32)
+        spec = dict(seed="a", share=0.5, windows={}, doors={}, icicles={})
+        for layer in ("strings", "windows", "doors", "icicles"):
+            before, after = (strings(s, ROW, layer, vegetation=dict(features=trees)) for s in (spec, dict(spec, gardens={})))
+            self.assertEqual(before, {r for r in after if r[2] > -2300} if layer == "strings" else after)
+        self.assertEqual(before, strings(spec, ROW, "icicles"))
+
+    def test_trees_that_belong_to_no_garden(self):
+        def lit(tree, *others, home=house(1, 0, 12), ways=(), **more):
+            town = scene([home, *others], vegetation=dict(features=[tree]), **more)
+            town["geography"]["features"] += ways
+            files = homes.compile_homes(dict(share=0, gardens=dict(share=1)), town, "homes")[1]
+            return bool(files)
+
+        def way(x, kind, **props):
+            return dict(properties=dict(kind=kind, **props), geometry=dict(type="LineString", coordinates=[[x * METRE, 5 * METRE], [x * METRE, 50 * METRE]]))
+
+        def cover(name, tag):
+            ring = [[x * METRE, y * METRE] for x, y in ((-9, 21), (30, 21), (30, 40), (-9, 40), (-9, 21))]
+            return dict(land_cover=dict(features=[dict(properties=dict(cover=name, sourceTag=tag), geometry=dict(type="Polygon", coordinates=[ring]))]))
+
+        behind = tree(1, 5, 25)
+        self.assertTrue(lit(behind) and lit(tree(1, 5, 25, "conifer")) and lit(behind, **cover("lawn", "landuse=grass")) and lit(behind, **cover("meadow", "leisure=garden")))
+        for away in (tree(1, 5, 32), tree(1, 5, 21), tree(1, 5, 25, height=12), tree(1, 5, 25, height=1), tree(1, 5, 25, "dead"), tree(1, 5, 25, "stump"),
+                     tree(1, 5, 25, None), tree(1, 5, 25, indoor=True), tree(1, 5, 25, crown=14), tree(1, 5, 6)):
+            with self.subTest(away=away):
+                self.assertFalse(lit(away))
+        for ground in (("woodland", "natural=wood"), ("meadow", "leisure=park"), ("lawn", "landuse=cemetery"), ("parking", "amenity=parking"), ("paving", None)):
+            with self.subTest(ground=ground):
+                self.assertFalse(lit(behind, **cover(*ground)))
+        beside = tree(1, 17, 16)                         # 6 m from the wall
+        for ways, seen in (((), True), ([way(20, "path", width=2)], True), ([way(18, "path", width=2)], False), ([way(14, "path", width=2)], False), ([way(23, "road", width=5)], False),
+                           ([way(23, "road", width=5, highway="service")], True), ([way(14, "road", width=1, highway="service")], False), ([way(18, "path", tunnel=True)], True)):
+            with self.subTest(ways=ways):
+                self.assertEqual(lit(beside, ways=ways), seen)
+        # The nearest building decides, and it needs to be a small home.
+        self.assertFalse(lit(beside, house(2, 21, 12, use="public")))
+        self.assertTrue(lit(beside, house(2, 26, 12, use="public")))
+        self.assertFalse(lit(tree(1, 5, 25), home=house(1, 0, 12, height_m=14, floors=4)))
+
     def test_the_first_neighbourhood_that_holds_a_home_counts(self):
         square = lambda x0, x1: [[x * METRE, y * METRE] for x, y in ((x0, -99), (x1, -99), (x1, 99), (x0, 99))]  # noqa: E731
         spec = dict(share=1, neighbourhoods=[dict(polygon=square(-450, 0), share=0), dict(polygon=square(-450, 200), palettes=dict(cool=1))])
@@ -297,7 +355,8 @@ class FestiveHomesTests(unittest.TestCase):
                               (dict(windows=dict(shares=1)), "windows of .* unknown keys: shares"), (dict(windows=dict(share=2)), "windows of .* from 0 to 1"),
                               (dict(windows=dict(things=dict(eaves=1))), "unknown keys: eaves"), (dict(windows=None), "object"), (dict(doors=dict(things=dict(star=1))), "doors of .* unknown keys: star"),
                               (dict(doors=dict(share=-1)), "doors of .* at least 0"), (dict(icicles=dict(things={})), "icicles of .* unknown keys: things"),
-                              (dict(icicles=dict(share=2)), "icicles of .* from 0 to 1"), (dict(balconies=dict(things=dict(star=1))), "balconies of .* unknown keys: star"), (dict(without=["house-x"]), "No building has the id house-x"),
+                              (dict(icicles=dict(share=2)), "icicles of .* from 0 to 1"), (dict(balconies=dict(things=dict(star=1))), "balconies of .* unknown keys: star"), (dict(gardens=dict(things={})), "gardens of .* unknown keys: things"),
+                              (dict(without=["house-x"]), "No building has the id house-x"),
                               (dict(neighbourhoods=[dict(share=1)]), "needs polygon"), (dict(neighbourhoods=[dict(polygon=bow)]), "crosses itself")):
             with self.subTest(message=message), self.assertRaisesRegex(ValueError, message):
                 homes.compile_homes(spec, scene(ROW), "homes")
@@ -324,6 +383,13 @@ class FestiveHomesTests(unittest.TestCase):
             self.assertEqual(len(found), len(case["railings"]), case["properties"])
             for row, known in zip(found, case["railings"]):
                 self.assertLess(math.dist(row, known), 0.01, case["properties"])
+
+    def test_the_strings_on_trees_are_those_the_game_is_tested_with(self):
+        for case in json.loads((FIXTURES / "festive-trees.json").read_text()):
+            found = [[*a, *b] for a, b in homes.tree_strings(case["tree"], 0, 0, 0)]
+            self.assertEqual(len(found), len(case["strings"]), case["tree"]["id"])
+            for row, known in zip(found, case["strings"]):
+                self.assertLess(math.dist(row, known), 0.01, case["tree"]["id"])
 
     def test_the_doors_are_those_the_game_is_tested_with(self):
         for case in json.loads((FIXTURES / "festive-doors.json").read_text()):

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Strings of lights on ordinary homes and on balconies, and things in their windows and at their doors (harness/festive_homes.py). The build has decided what goes
+// Strings of lights on ordinary homes, balconies and garden trees, and things in their windows and at their doors (harness/festive_homes.py). The build has decided what goes
 // where: one small file for each square kilometre, nine numbers a row. A square near the camera is one draw for its strings and one
 // for its windows and doors. A string is one flat strip that turns to the camera whatever its length, because the shader paints the bulbs. It
 // knows how wide a pixel is there, so far away they run together into a line of light instead of flickering. Icicles are
@@ -19,18 +19,20 @@ const vertexShader = `
   uniform float viewportHeight, reach;
   attribute vec3 from, span, look;
   flat varying vec3 vLook;
+  flat varying float size;
   varying vec2 at;           // metres along the string and above it
   varying float pixel, fade;
   void main() {
     vec3 along = span * .01, start = from * .01, middle = start + along * .5, eye = cameraPosition - modelMatrix[3].xyz;
-    float size = length(along), away = distance(eye, middle);
+    size = length(along);
+    float away = distance(eye, middle);
     pixel = 2. * away / (projectionMatrix[1][1] * viewportHeight);
     fade = 1. - smoothstep(reach * .55, reach, away);
     along /= size;
     vec3 side = cross(along, normalize(eye - middle));
     side *= (side.y < 0. ? -1. : 1.) / max(length(side), .05);
     float wide = max(.3, pixel * 2.2), drop = -.01 * look.y;
-    at = vec2(size * position.x, wide * position.y);
+    at = vec2(mix(-pixel, size + pixel, position.x), wide * position.y);
     if (drop > 0.) {         // icicles hang straight down and turn to the camera only where they are smaller than a pixel
       side = mix(vec3(0., 1., 0.), side, smoothstep(.3, 1., pixel / drop));
       float glow = .06 + 1.5 * pixel;
@@ -45,6 +47,7 @@ const fragmentShader = `
   uniform vec3 colors[COLORS];
   uniform float power, lamps;
   flat varying vec3 vLook;
+  flat varying float size;
   varying vec2 at;
   varying float pixel, fade;
   vec3 tint(float i) { return colors[int(vLook.x) * 4 + int(mod(i, 4.))]; }
@@ -67,9 +70,11 @@ const fragmentShader = `
     return vec4(mix(tint(i), mean, many) * dot(light, vec2(2., .6)), max(drops, edge(abs(down) - .006) * thin));
   }
   void main() {
+    // The ends go out over one pixel. Cut off sharply, the short strings on a tree would flicker from far away.
+    float seen = fade * clamp((size * .5 - abs(at.x - size * .5)) / pixel + .5, 0., 1.);
     if (vLook.y < 0.) {
-      vec4 seen = icicles(-.01 * vLook.y);
-      gl_FragColor = vec4(vec3(.75) * mix(1., .1, lamps) * seen.a + min(seen.rgb, 1.) * power, seen.a) * fade;
+      vec4 hung = icicles(-.01 * vLook.y);
+      gl_FragColor = vec4(vec3(.75) * mix(1., .1, lamps) * hung.a + min(hung.rgb, 1.) * power, hung.a) * seen;
       return;
     }
     float gap = vLook.y * .01, i = floor(at.x / gap), beside = at.x - (i + .5) * gap;
@@ -86,7 +91,7 @@ const fragmentShader = `
     float glass = edge(length(vec2(beside, at.y + .03)) - .032) * step(pixel, .05);
     vec3 body = mix(vec3(.13), tint(i) * .8 + .1, glass) * mix(1., .1, lamps);
     // One pass for both: the wire hides what is behind it, the light is added.
-    gl_FragColor = vec4(body * max(wire, glass) + light * power, max(wire, glass)) * fade;
+    gl_FragColor = vec4(body * max(wire, glass) + light * power, max(wire, glass)) * seen;
   }`;
 
 const windowVertex = `

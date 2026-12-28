@@ -9,6 +9,7 @@ import {PROFILES} from '../src/device-profile.js';
 import {paintFacade} from '../src/fabric-materials.js';
 import {footprintShape} from '../src/footprint-shape.js';
 import {civilInstant, clockFormatter} from '../src/start-time.js';
+import {computeVegetation, vegetationResources} from '../src/vegetation.js';
 
 const homes = {version: 1, status: 'Synthetic', cell_m: 1000, palettes: [['#ffd08a', '#ffd08a', '#ffd08a', '#ffd08a']]};
 const rows = {version: 1, strings: [0, 400, 0, 1000, 0, 0, 0, 34, 7, 0, 400, 0, 500, 200, 0, 0, 34, 7]};
@@ -330,6 +331,26 @@ test('the railings taken by the build are those of the balconies the game builds
       if (slab) { assert.ok(faces.every(face => off(p.clone().setY(y + .02), face) > .015), `below the edge: ${where}`); continue; }
       front.triangle.getInterpolation(front.triangle.closestPointToPoint(p, near), ...front.uvs, uv);
       assert.ok((uv.x % 1) * 384 > 130 && (uv.x % 1) * 384 < 254 && Math.abs(uv.y % 1 - .365) < .003, `not the edge of a balcony: ${where}`);
+    }
+  }
+});
+
+test('the strings on a garden tree lie on the crown the game draws, near and far', () => {
+  const resources = vegetationResources(), near = new THREE.Vector3();
+  for (const {tree, strings} of JSON.parse(readFileSync(new URL('./fixtures/festive-trees.json', import.meta.url)))) {
+    const feature = {...tree, geometry: {type: 'Point', coordinates: [0, 0]}}, {form, crown_diameter_m: wide} = tree.properties;
+    const [{entries: [{matrix}]}] = computeVegetation([feature], p => p, () => 0), conifer = form === 'conifer';
+    const {branches, sprays, far} = resources.recipe(conifer ? form : 'dead');
+    // The full crown and the simpler one of a conifer. A bare tree has the same limbs at every distance.
+    for (const [shape, most, typical] of conifer ? [[sprays, .06, .015], [far, .13, .035]] : [[branches, .035, .035]]) {
+      const {position} = shape.attributes, corner = i => new THREE.Vector3().fromBufferAttribute(position, shape.index.getX(i)).applyMatrix4(matrix);
+      const faces = Array.from({length: shape.index.count / 3}, (_, i) => new THREE.Triangle(corner(3 * i), corner(3 * i + 1), corner(3 * i + 2)));
+      const off = strings.flatMap(([x0, y0, z0, x1, y1, z1]) => [.2, .5, .8].map(s => {
+        const p = new THREE.Vector3(x0 + s * (x1 - x0), y0 + s * (y1 - y0), z0 + s * (z1 - z0));
+        return Math.min(...faces.map(face => face.closestPointToPoint(p, near).distanceTo(p)));
+      })).sort((a, b) => a - b);
+      const [middle, last] = [off[off.length >> 1], off.at(-1)];
+      assert.ok(last < Math.max(.035, most * wide) && middle < Math.max(.035, typical * wide), `${tree.id}: ${middle} and ${last} m off`);
     }
   }
 });
